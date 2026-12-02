@@ -11,9 +11,12 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
       - name: Pobierz model z Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p app/src/main/assets
-          curl -L -o app/src/main/assets/Grzyby2_mobile.onnx https://github.com
+          gh release download v1.0 -p "Grzyby2_mobile.onnx" -D app/src/main/assets --clobber
+          ls -lh app/src/main/assets/Grzyby2_mobile.onnx
       - name: Zbuduj APK
         run: |
           gradle wrapper --gradle-version 8.5
