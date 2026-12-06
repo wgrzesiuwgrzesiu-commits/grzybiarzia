@@ -4,14 +4,27 @@ import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import android.Manifest
+import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.*
+import android.media.AudioManager
+import android.media.ToneGenerator
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.provider.MediaStore
 import android.util.AttributeSet
 import android.view.Gravity
 import android.view.View
+import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
@@ -23,7 +36,11 @@ import androidx.camera.view.PreviewView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import java.nio.FloatBuffer
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.Executors
+import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
@@ -32,19 +49,32 @@ data class Detection(val rect: RectF, val label: String, val score: Float, val c
 
 class OverlayView(context: Context, attrs: AttributeSet? = null) : View(context, attrs) {
     var detections: List<Detection> = emptyList()
+    var imageWidth: Int = 1
+    var imageHeight: Int = 1
+
     private val boxPaint = Paint().apply { style = Paint.Style.STROKE; strokeWidth = 8f }
     private val bgPaint = Paint().apply { style = Paint.Style.FILL }
     private val textPaint = Paint().apply { color = Color.WHITE; textSize = 44f; isFakeBoldText = true }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        if (width <= 0 || height <= 0 || imageWidth <= 0 || imageHeight <= 0) return
+
+        val scale = max(width.toFloat() / imageWidth, height.toFloat() / imageHeight)
+        val scaledW = imageWidth * scale
+        val scaledH = imageHeight * scale
+        val offsetX = (width - scaledW) / 2f
+        val offsetY = (height - scaledH) / 2f
+
         for (d in detections) {
             boxPaint.color = d.color
             bgPaint.color = d.color
-            val left = d.rect.left * width
-            val top = d.rect.top * height
-            val right = d.rect.right * width
-            val bottom = d.rect.bottom * height
+
+            val left = d.rect.left * scaledW + offsetX
+            val top = d.rect.top * scaledH + offsetY
+            val right = d.rect.right * scaledW + offsetX
+            val bottom = d.rect.bottom * scaledH + offsetY
+
             canvas.drawRect(left, top, right, bottom, boxPaint)
             val txt = "${d.label} ${(d.score * 100).toInt()}%"
             val tw = textPaint.measureText(txt)
@@ -58,55 +88,148 @@ class MainActivity : AppCompatActivity() {
     private lateinit var previewView: PreviewView
     private lateinit var overlayView: OverlayView
     private lateinit var infoText: TextView
-    private var threshold = 0.45f
+    private lateinit var timelapseBtn: Button
+    private lateinit var lastHitPreview: ImageView
+    private lateinit var lastHitLabel: TextView
+
+    // Intuicyjna czułość: 5% (ostrożny) -> 90% (bardzo czuły), domyślnie 35% (próg pewności 65%)
+    private var sensitivity = 35
+    private var threshold = 0.65f
+
     private var ortEnv: OrtEnvironment? = null
     private var ortSession: OrtSession? = null
     private val executor = Executors.newSingleThreadExecutor()
-    private val classes = listOf("jadalny", "nieznany_grzyb", "trujacy")
+    private val classes = listOf("tlo", "jadalny", "nieznany_grzyb", "trujacy")
+
+    // Filtr duchów + stabilizacja w ruchu
+    private var prevFrameDetections: List<Detection> = emptyList()
+    private var lastConfirmedDetections: List<Detection> = emptyList()
+    private var lastConfirmedTime: Long = 0L
+
+    // Alarm (wibracja + dźwięk) i zapis trafienia z ramką
+    private var lastAlertTime: Long = 0L
+    private var toneGen: ToneGenerator? = null
+
+    // Zdjęcia poklatkowe (Timelapse)
+    private var imageCapture: ImageCapture? = null
+    private var isTimelapseOn = false
+    private var photoCount = 0
+    private val timelapseHandler = Handler(Looper.getMainLooper())
+    private val timelapseRunnable = object : Runnable {
+        override fun run() {
+            if (isTimelapseOn) {
+                takeTimelapsePhoto()
+                timelapseHandler.postDelayed(this, 2000L)
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        try {
+            toneGen = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 95)
+        } catch (_: Exception) {}
+
         val root = FrameLayout(this)
-        previewView = PreviewView(this)
+        previewView = PreviewView(this).apply {
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+        }
         overlayView = OverlayView(this)
 
+        // Miniaturka ostatniego trafienia z ramką w prawym górnym rogu
+        val hitBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#E6FFFFFF"))
+            setPadding(8, 8, 8, 8)
+            visibility = View.GONE
+        }
+        val hitInner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#EE111111"))
+            setPadding(10, 10, 10, 10)
+        }
+        lastHitLabel = TextView(this).apply {
+            text = "Ostatni grzyb:"
+            setTextColor(Color.WHITE)
+            textSize = 12f
+        }
+        lastHitPreview = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+        }
+        hitInner.addView(lastHitLabel)
+        hitInner.addView(lastHitPreview, LinearLayout.LayoutParams(260, 260))
+        hitBox.addView(hitInner)
+
+        // Dolny panel sterowania
         val bottomPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#CC111111"))
-            setPadding(36, 24, 36, 36)
+            setPadding(36, 20, 36, 32)
         }
+
+        timelapseBtn = Button(this).apply {
+            text = "TIMELAPSE (co 2s): WYŁ"
+            setBackgroundColor(Color.parseColor("#37474F"))
+            setTextColor(Color.WHITE)
+            setOnClickListener {
+                isTimelapseOn = !isTimelapseOn
+                if (isTimelapseOn) {
+                    text = "TIMELAPSE (co 2s): WŁ | Zapisano: $photoCount"
+                    setBackgroundColor(Color.parseColor("#2E7D32"))
+                    timelapseHandler.post(timelapseRunnable)
+                } else {
+                    text = "TIMELAPSE (co 2s): WYŁ | Zapisano: $photoCount"
+                    setBackgroundColor(Color.parseColor("#37474F"))
+                    timelapseHandler.removeCallbacks(timelapseRunnable)
+                }
+            }
+        }
+
         infoText = TextView(this).apply {
-            text = "Czułość wykrywania: 45% | Skieruj kamerę na grzyba"
+            text = "Ładowanie modelu AI..."
             setTextColor(Color.WHITE)
             textSize = 15f
+            setPadding(0, 14, 0, 8)
         }
+
         val seekBar = SeekBar(this).apply {
-            max = 85
-            progress = 45
+            max = 90
+            progress = 35
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
-                    threshold = max(15, p) / 100f
-                    infoText.text = "Czułość wykrywania: ${(threshold * 100).toInt()}%"
+                    sensitivity = max(5, p)
+                    threshold = (100 - sensitivity) / 100f
+                    infoText.text = "Czułość: $sensitivity% (min. pewność: ${(threshold * 100).toInt()}%)"
                 }
                 override fun onStartTrackingTouch(s: SeekBar?) {}
                 override fun onStopTrackingTouch(s: SeekBar?) {}
             })
         }
+
+        bottomPanel.addView(timelapseBtn)
         bottomPanel.addView(infoText)
         bottomPanel.addView(seekBar)
 
         root.addView(previewView, FrameLayout.LayoutParams(-1, -1))
         root.addView(overlayView, FrameLayout.LayoutParams(-1, -1))
+        val hitParams = FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply {
+            setMargins(0, 64, 24, 0)
+        }
+        root.addView(hitBox, hitParams)
         root.addView(bottomPanel, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
         setContentView(root)
+
+        lastHitPreview.tag = hitBox
 
         executor.execute {
             try {
                 ortEnv = OrtEnvironment.getEnvironment()
                 val modelBytes = assets.open("Grzyby2_mobile.onnx").readBytes()
                 ortSession = ortEnv?.createSession(modelBytes, OrtSession.SessionOptions())
-                runOnUiThread { infoText.text = "Model gotowy! Czułość: 45%" }
+                runOnUiThread {
+                    infoText.text = "Model gotowy! Czułość: $sensitivity% (min. pewność: ${(threshold * 100).toInt()}%)"
+                }
             } catch (e: Exception) {
                 runOnUiThread { infoText.text = "Błąd ładowania modelu: ${e.message}" }
             }
@@ -119,6 +242,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onDestroy() {
+        super.onDestroy()
+        isTimelapseOn = false
+        timelapseHandler.removeCallbacks(timelapseRunnable)
+        toneGen?.release()
+    }
+
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) startCamera()
@@ -126,83 +256,3 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startCamera() {
-        val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
-        cameraProviderFuture.addListener({
-            val cameraProvider = cameraProviderFuture.get()
-            val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
-            val analyzer = ImageAnalysis.Builder()
-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .build()
-                .also { it.setAnalyzer(executor) { image -> analyzeFrame(image) } }
-            cameraProvider.unbindAll()
-            cameraProvider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, analyzer)
-        }, ContextCompat.getMainExecutor(this))
-    }
-
-    private fun analyzeFrame(image: ImageProxy) {
-        val session = ortSession ?: run { image.close(); return }
-        val env = ortEnv ?: run { image.close(); return }
-        try {
-            val bmp = image.toBitmap()
-            val matrix = Matrix().apply { postRotate(image.imageInfo.rotationDegrees.toFloat()) }
-            val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
-            val scaled = Bitmap.createScaledBitmap(rotated, 384, 384, true)
-
-            val floatBuffer = FloatBuffer.allocate(3 * 384 * 384)
-            val pixels = IntArray(384 * 384)
-            scaled.getPixels(pixels, 0, 384, 0, 0, 384, 384)
-            val mean = floatArrayOf(0.485f, 0.456f, 0.406f)
-            val std = floatArrayOf(0.229f, 0.224f, 0.225f)
-
-            for (c in 0..2) {
-                for (i in pixels.indices) {
-                    val v = when (c) {
-                        0 -> ((pixels[i] shr 16) and 0xFF) / 255f
-                        1 -> ((pixels[i] shr 8) and 0xFF) / 255f
-                        else -> (pixels[i] and 0xFF) / 255f
-                    }
-                    floatBuffer.put((v - mean[c]) / std[c])
-                }
-            }
-            floatBuffer.rewind()
-
-            val inputName = session.inputNames.iterator().next()
-            val tensor = OnnxTensor.createTensor(env, floatBuffer, longArrayOf(1, 3, 384, 384))
-            val results = session.run(mapOf(inputName to tensor))
-
-            val boxesRaw = (results[0].value as Array<Array<FloatArray>>)[0]
-            val logitsRaw = (results[1].value as Array<Array<FloatArray>>)[0]
-            val found = mutableListOf<Detection>()
-
-            for (i in boxesRaw.indices) {
-                var bestIdx = 0
-                var bestProb = 0f
-                for (c in logitsRaw[i].indices) {
-                    val prob = 1f / (1f + exp(-logitsRaw[i][c]))
-                    if (prob > bestProb) { bestProb = prob; bestIdx = c }
-                }
-                if (bestProb >= threshold && bestIdx < classes.size) {
-                    val cx = boxesRaw[i][0]; val cy = boxesRaw[i][1]
-                    val w = boxesRaw[i][2]; val h = boxesRaw[i][3]
-                    val rect = RectF(max(0f, cx - w / 2f), max(0f, cy - h / 2f), min(1f, cx + w / 2f), min(1f, cy + h / 2f))
-                    val lbl = classes[bestIdx]
-                    val col = when (lbl) {
-                        "jadalny" -> Color.parseColor("#2E7D32")
-                        "trujacy" -> Color.parseColor("#C62828")
-                        else -> Color.parseColor("#F9A825")
-                    }
-                    found.add(Detection(rect, lbl, bestProb, col))
-                }
-            }
-            tensor.close()
-            results.close()
-            runOnUiThread {
-                overlayView.detections = found
-                overlayView.invalidate()
-            }
-        } catch (_: Exception) {
-        } finally {
-            image.close()
-        }
-    }
-}
