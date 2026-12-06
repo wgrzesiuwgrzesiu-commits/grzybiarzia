@@ -92,7 +92,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var lastHitPreview: ImageView
     private lateinit var lastHitLabel: TextView
 
-    // Intuicyjna czułość: 5% (ostrożny) -> 90% (bardzo czuły), domyślnie 35% (próg pewności 65%)
     private var sensitivity = 35
     private var threshold = 0.65f
 
@@ -101,16 +100,13 @@ class MainActivity : AppCompatActivity() {
     private val executor = Executors.newSingleThreadExecutor()
     private val classes = listOf("tlo", "jadalny", "nieznany_grzyb", "trujacy")
 
-    // Filtr duchów + stabilizacja w ruchu
     private var prevFrameDetections: List<Detection> = emptyList()
     private var lastConfirmedDetections: List<Detection> = emptyList()
     private var lastConfirmedTime: Long = 0L
 
-    // Alarm (wibracja + dźwięk) i zapis trafienia z ramką
     private var lastAlertTime: Long = 0L
     private var toneGen: ToneGenerator? = null
 
-    // Zdjęcia poklatkowe (Timelapse)
     private var imageCapture: ImageCapture? = null
     private var isTimelapseOn = false
     private var photoCount = 0
@@ -137,7 +133,6 @@ class MainActivity : AppCompatActivity() {
         }
         overlayView = OverlayView(this)
 
-        // Miniaturka ostatniego trafienia z ramką w prawym górnym rogu
         val hitBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#E6FFFFFF"))
@@ -161,7 +156,6 @@ class MainActivity : AppCompatActivity() {
         hitInner.addView(lastHitPreview, LinearLayout.LayoutParams(260, 260))
         hitBox.addView(hitInner)
 
-        // Dolny panel sterowania
         val bottomPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#CC111111"))
@@ -256,3 +250,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startCamera() {
+        val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
+        cameraProviderFuture.addListener({
+            val cameraProvider = cameraProviderFuture.get()
+            val previewBuilder = Preview.Builder()
+            try {
+                previewBuilder.setPreviewStabilizationEnabled(true)
+            } catch (_: Exception) {}
