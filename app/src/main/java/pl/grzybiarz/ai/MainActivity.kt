@@ -250,11 +250,11 @@ Toast.makeText(this, "Zapisano zdjęcie treningowe #$savedCount", Toast.LENGTH_S
 } catch (_: Exception) {}
 }
 }
-private fun updateHitPreviewAndAlert(frameBmp: Bitmap, detections: List) {
+private fun updateHitPreviewAndAlert(frameBmp: Bitmap, detections: List<Detection>) {
 val now = System.currentTimeMillis()
 if (now - lastAlertTime >= 1500L) {
 lastAlertTime = now
-val hasEdible = detections.any { it.label == "jadalny" }
+val hasEdible = detections.any { d: Detection -> d.label == "jadalny" }
 try {
 if (hasEdible) toneGen?.startTone(ToneGenerator.TONE_PROP_BEEP2, 200)
 else toneGen?.startTone(ToneGenerator.TONE_PROP_BEEP, 100)
@@ -276,7 +276,7 @@ val tw = pText.measureText(txt)
 canvas.drawRect(l, max(0f, t - 42f), l + tw + 16f, t, pBg)
 canvas.drawText(txt, l + 8f, max(30f, t - 10f), pText)
 }
-        val topDet = detections.maxByOrNull { d -> d.score }
+      val topDet = detections.maxByOrNull { d: Detection -> d.score }
         runOnUiThread {
             (lastHitPreview.tag as? View)?.visibility = View.VISIBLE
             lastHitPreview.setImageBitmap(annotated)
