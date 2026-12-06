@@ -276,80 +276,103 @@ val tw = pText.measureText(txt)
 canvas.drawRect(l, max(0f, t - 42f), l + tw + 16f, t, pBg)
 canvas.drawText(txt, l + 8f, max(30f, t - 10f), pText)
 }
-val topDet = detections.maxByOrNull { it.score }
-runOnUiThread {
-(lastHitPreview.tag as? View)?.visibility = View.VISIBLE
-lastHitPreview.setImageBitmap(annotated)
-lastHitLabel.text = "Ostatni: ${topDet?.label ?: ""} ${(topDet?.score?.times(100))?.toInt() ?: 0}%"
-}
-}
-private fun analyzeFrame(image: ImageProxy) {
-val session = ortSession ?: run { image.close(); return }
-val env = ortEnv ?: run { image.close(); return }
-try {
-val bmp = image.toBitmap()
-val matrix = Matrix().apply { postRotate(image.imageInfo.rotationDegrees.toFloat()) }
-val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
-latestFrameBitmap = rotated
-val rotW = rotated.width; val rotH = rotated.height
-val scaled = Bitmap.createScaledBitmap(rotated, 384, 384, true)
-val floatBuffer = FloatBuffer.allocate(3 * 384 * 384)
-val pixels = IntArray(384 * 384)
-scaled.getPixels(pixels, 0, 384, 0, 0, 384, 384)
-val mean = floatArrayOf(0.485f, 0.456f, 0.406f)
-val std = floatArrayOf(0.229f, 0.224f, 0.225f)
-for (c in 0..2) {
-for (i in pixels.indices) {
-val v = when (c) {
-0 -> ((pixels[i] shr 16) and 0xFF) / 255f
-1 -> ((pixels[i] shr 8) and 0xFF) / 255f
-else -> (pixels[i] and 0xFF) / 255f
-}
-floatBuffer.put((v - mean[c]) / std[c])
-}
-}
-floatBuffer.rewind()
-val inputName = session.inputNames.iterator().next()
-val tensor = OnnxTensor.createTensor(env, floatBuffer, longArrayOf(1, 3, 384, 384))
-val results = session.run(mapOf(inputName to tensor))
-val boxesRaw = (results[0].value as Array<Array>)[0]
-val logitsRaw = (results[1].value as Array<Array>)[0]
-val found = mutableListOf()
-for (i in boxesRaw.indices) {
-var bestIdx = 0; var bestProb = 0f
-for (c in 1 until min(logitsRaw[i].size, classes.size)) {
-val prob = 1f / (1f + exp(-logitsRaw[i][c]))
-if (prob > bestProb) { bestProb = prob; bestIdx = c }
-}
-if (bestProb >= threshold && bestIdx > 0) {
-val cx = boxesRaw[i][0]; val cy = boxesRaw[i][1]
-val w = boxesRaw[i][2]; val h = boxesRaw[i][3]
-if (w in 0.04f..0.52f && h in 0.04f..0.52f) {
-val rect = RectF(max(0f, cx - w / 2f), max(0f, cy - h / 2f), min(1f, cx + w / 2f), min(1f, cy + h / 2f))
-val lbl = classes[bestIdx]
-val col = when (lbl) {
-"jadalny" -> Color.parseColor("#2E7D32")
-"trujacy" -> Color.parseColor("#C62828")
-else -> Color.parseColor("#F9A825")
-}
-found.add(Detection(rect, lbl, bestProb, col))
-}
-}
-}
-tensor.close()
-results.close()
-if (found.isNotEmpty()) updateHitPreviewAndAlert(rotated, found)
-val now = System.currentTimeMillis()
-val toDraw = if (found.isNotEmpty()) {
-lastDetections = found; lastDetectionTime = now; found
-} else if (now - lastDetectionTime < 350L) lastDetections else emptyList()
-runOnUiThread {
-overlayView.imageWidth = rotW; overlayView.imageHeight = rotH
-overlayView.detections = toDraw; overlayView.invalidate()
-}
-} catch (_: Exception) {
-} finally {
-image.close()
-}
-}
+        val topDet = detections.maxByOrNull { d -> d.score }
+        runOnUiThread {
+            (lastHitPreview.tag as? View)?.visibility = View.VISIBLE
+            lastHitPreview.setImageBitmap(annotated)
+            lastHitLabel.text = "Ostatni: ${topDet?.label ?: ""} ${(topDet?.score?.times(100))?.toInt() ?: 0}%"
+        }
+    }
+
+    private fun analyzeFrame(image: ImageProxy) {
+        val session = ortSession ?: run { image.close(); return }
+        val env = ortEnv ?: run { image.close(); return }
+        try {
+            val bmp = image.toBitmap()
+            val matrix = Matrix().apply { postRotate(image.imageInfo.rotationDegrees.toFloat()) }
+            val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
+            latestFrameBitmap = rotated
+            val rotW = rotated.width
+            val rotH = rotated.height
+            val scaled = Bitmap.createScaledBitmap(rotated, 384, 384, true)
+
+            val floatBuffer = FloatBuffer.allocate(3 * 384 * 384)
+            val pixels = IntArray(384 * 384)
+            scaled.getPixels(pixels, 0, 384, 0, 0, 384, 384)
+            val mean = floatArrayOf(0.485f, 0.456f, 0.406f)
+            val std = floatArrayOf(0.229f, 0.224f, 0.225f)
+
+            for (c in 0..2) {
+                for (i in pixels.indices) {
+                    val v = when (c) {
+                        0 -> ((pixels[i] shr 16) and 0xFF) / 255f
+                        1 -> ((pixels[i] shr 8) and 0xFF) / 255f
+                        else -> (pixels[i] and 0xFF) / 255f
+                    }
+                    floatBuffer.put((v - mean[c]) / std[c])
+                }
+            }
+            floatBuffer.rewind()
+
+            val inputName = session.inputNames.iterator().next()
+            val tensor = OnnxTensor.createTensor(env, floatBuffer, longArrayOf(1, 3, 384, 384))
+            val results = session.run(mapOf(inputName to tensor))
+
+            @Suppress("UNCHECKED_CAST")
+            val boxesRaw = (results[0].value as Array<Array<FloatArray>>)[0]
+            @Suppress("UNCHECKED_CAST")
+            val logitsRaw = (results[1].value as Array<Array<FloatArray>>)[0]
+            val found = mutableListOf<Detection>()
+
+            for (i in boxesRaw.indices) {
+                var bestIdx = 0
+                var bestProb = 0f
+                for (c in 1 until min(logitsRaw[i].size, classes.size)) {
+                    val prob = 1f / (1f + exp(-logitsRaw[i][c]))
+                    if (prob > bestProb) { bestProb = prob; bestIdx = c }
+                }
+                if (bestProb >= threshold && bestIdx > 0) {
+                    val cx = boxesRaw[i][0]
+                    val cy = boxesRaw[i][1]
+                    val w = boxesRaw[i][2]
+                    val h = boxesRaw[i][3]
+                    if (w in 0.04f..0.52f && h in 0.04f..0.52f) {
+                        val rect = RectF(max(0f, cx - w / 2f), max(0f, cy - h / 2f), min(1f, cx + w / 2f), min(1f, cy + h / 2f))
+                        val lbl = classes[bestIdx]
+                        val col = when (lbl) {
+                            "jadalny" -> Color.parseColor("#2E7D32")
+                            "trujacy" -> Color.parseColor("#C62828")
+                            else -> Color.parseColor("#F9A825")
+                        }
+                        found.add(Detection(rect, lbl, bestProb, col))
+                    }
+                }
+            }
+            tensor.close()
+            results.close()
+
+            if (found.isNotEmpty()) updateHitPreviewAndAlert(rotated, found)
+
+            val now = System.currentTimeMillis()
+            val toDraw = if (found.isNotEmpty()) {
+                lastDetections = found
+                lastDetectionTime = now
+                found
+            } else if (now - lastDetectionTime < 350L) {
+                lastDetections
+            } else {
+                emptyList()
+            }
+
+            runOnUiThread {
+                overlayView.imageWidth = rotW
+                overlayView.imageHeight = rotH
+                overlayView.detections = toDraw
+                overlayView.invalidate()
+            }
+        } catch (_: Exception) {
+        } finally {
+            image.close()
+        }
+    }
 }
