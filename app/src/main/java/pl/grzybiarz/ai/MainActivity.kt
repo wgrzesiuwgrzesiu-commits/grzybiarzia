@@ -33,6 +33,8 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.*
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import android.hardware.camera2.CaptureRequest
+import androidx.camera.camera2.interop.Camera2Interop
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import java.nio.FloatBuffer
@@ -249,14 +251,30 @@ class MainActivity : AppCompatActivity() {
         else Toast.makeText(this, "Wymagany dostęp do kamery!", Toast.LENGTH_LONG).show()
     }
 
+       @androidx.annotation.OptIn(androidx.camera.camera2.interop.ExperimentalCamera2Interop::class)
     private fun startCamera() {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
         cameraProviderFuture.addListener({
             val cameraProvider = cameraProviderFuture.get()
             val previewBuilder = Preview.Builder()
-          
+            try {
+                Camera2Interop.Extender(previewBuilder).setCaptureRequestOption(
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                )
+            } catch (_: Exception) {}
+            val preview = previewBuilder.build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
+
+            val analyzer = ImageAnalysis.Builder()
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .build()
+                .also { it.setAnalyzer(executor) { image -> analyzeFrame(image) } }
+
+            cameraProvider.unbindAll()
+            cameraProvider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, analyzer)
         }, ContextCompat.getMainExecutor(this))
     }
+
 
     private fun triggerAlertAndSaveHit(frameBmp: Bitmap, detections: List<Detection>) {
         val now = System.currentTimeMillis()
