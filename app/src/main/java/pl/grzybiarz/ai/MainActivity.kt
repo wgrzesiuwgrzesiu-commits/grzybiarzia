@@ -257,3 +257,196 @@ class MainActivity : AppCompatActivity() {
             try {
                 previewBuilder.setPreviewStabilizationEnabled(true)
             } catch (_: Exception) {}
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun triggerAlertAndSaveHit(frameBmp: Bitmap, detections: List<Detection>) {
+        val now = System.currentTimeMillis()
+        if (now - lastAlertTime < 1800L) return
+        lastAlertTime = now
+
+        val hasEdible = detections.any { it.label == "jadalny" }
+        try {
+            if (hasEdible) toneGen?.startTone(ToneGenerator.TONE_PROP_BEEP2, 220)
+            else toneGen?.startTone(ToneGenerator.TONE_PROP_BEEP, 120)
+
+            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vibrator.vibrate(VibrationEffect.createOneShot(if (hasEdible) 250L else 100L, VibrationEffect.DEFAULT_AMPLITUDE))
+            } else {
+                @Suppress("DEPRECATION")
+                vibrator.vibrate(150L)
+            }
+        } catch (_: Exception) {}
+
+        val annotated = frameBmp.copy(Bitmap.Config.ARGB_8888, true)
+        val canvas = Canvas(annotated)
+        val pBox = Paint().apply { style = Paint.Style.STROKE; strokeWidth = 10f }
+        val pText = Paint().apply { color = Color.WHITE; textSize = 42f; isFakeBoldText = true }
+        val pBg = Paint().apply { style = Paint.Style.FILL }
+
+        for (d in detections) {
+            pBox.color = d.color
+            pBg.color = d.color
+            val l = d.rect.left * annotated.width
+            val t = d.rect.top * annotated.height
+            val r = d.rect.right * annotated.width
+            val b = d.rect.bottom * annotated.height
+            canvas.drawRect(l, t, r, b, pBox)
+            val txt = "${d.label} ${(d.score * 100).toInt()}%"
+            val tw = pText.measureText(txt)
+            canvas.drawRect(l, max(0f, t - 52f), l + tw + 20f, t, pBg)
+            canvas.drawText(txt, l + 10f, max(38f, t - 12f), pText)
+        }
+
+        try {
+            val name = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val cv = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, "Trafienie_$name.jpg")
+                put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/GrzybiarzAI_Trafienia")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+            }
+            contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv)?.let { uri ->
+                contentResolver.openOutputStream(uri)?.use { out -> annotated.compress(Bitmap.CompressFormat.JPEG, 92, out) }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    cv.clear()
+                    cv.put(MediaStore.Images.Media.IS_PENDING, 0)
+                    contentResolver.update(uri, cv, null, null)
+                }
+            }
+        } catch (_: Exception) {}
+
+        val topDet = detections.maxByOrNull { it.score }
+        runOnUiThread {
+            (lastHitPreview.tag as? View)?.visibility = View.VISIBLE
+            lastHitPreview.setImageBitmap(annotated)
+            lastHitLabel.text = "Trafienie: ${topDet?.label ?: ""} ${(topDet?.score?.times(100))?.toInt() ?: 0}%"
+        }
+    }
+
+    private fun takeTimelapsePhoto() {
+        val capture = imageCapture ?: return
+        val name = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+        val contentValues = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, "Grzyb_$name")
+            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/GrzybiarzAI")
+            }
+        }
+        val outputOptions = ImageCapture.OutputFileOptions.Builder(contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, contentValues).build()
+        capture.takePicture(outputOptions, ContextCompat.getMainExecutor(this), object : ImageCapture.OnImageSavedCallback {
+            override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                photoCount++
+                if (isTimelapseOn) timelapseBtn.text = "TIMELAPSE (co 2s): WŁ | Zapisano: $photoCount"
+            }
+            override fun onError(exc: ImageCaptureException) {}
+        })
+    }
+
+    private fun analyzeFrame(image: ImageProxy) {
+        val session = ortSession ?: run { image.close(); return }
+        val env = ortEnv ?: run { image.close(); return }
+        try {
+            val bmp = image.toBitmap()
+            val matrix = Matrix().apply { postRotate(image.imageInfo.rotationDegrees.toFloat()) }
+            val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
+            val rotW = rotated.width
+            val rotH = rotated.height
+            val scaled = Bitmap.createScaledBitmap(rotated, 384, 384, true)
+
+            val floatBuffer = FloatBuffer.allocate(3 * 384 * 384)
+            val pixels = IntArray(384 * 384)
+            scaled.getPixels(pixels, 0, 384, 0, 0, 384, 384)
+            val mean = floatArrayOf(0.485f, 0.456f, 0.406f)
+            val std = floatArrayOf(0.229f, 0.224f, 0.225f)
+
+            for (c in 0..2) {
+                for (i in pixels.indices) {
+                    val v = when (c) {
+                        0 -> ((pixels[i] shr 16) and 0xFF) / 255f
+                        1 -> ((pixels[i] shr 8) and 0xFF) / 255f
+                        else -> (pixels[i] and 0xFF) / 255f
+                    }
+                    floatBuffer.put((v - mean[c]) / std[c])
+                }
+            }
+            floatBuffer.rewind()
+
+            val inputName = session.inputNames.iterator().next()
+            val tensor = OnnxTensor.createTensor(env, floatBuffer, longArrayOf(1, 3, 384, 384))
+            val results = session.run(mapOf(inputName to tensor))
+
+            val boxesRaw = (results[0].value as Array<Array<FloatArray>>)[0]
+            val logitsRaw = (results[1].value as Array<Array<FloatArray>>)[0]
+            val rawFound = mutableListOf<Detection>()
+
+            for (i in boxesRaw.indices) {
+                var bestIdx = 0
+                var bestProb = 0f
+                for (c in 1 until min(logitsRaw[i].size, classes.size)) {
+                    val prob = 1f / (1f + exp(-logitsRaw[i][c]))
+                    if (prob > bestProb) { bestProb = prob; bestIdx = c }
+                }
+                if (bestProb >= threshold && bestIdx > 0) {
+                    val cx = boxesRaw[i][0]; val cy = boxesRaw[i][1]
+                    val w = boxesRaw[i][2]; val h = boxesRaw[i][3]
+                    if (w in 0.04f..0.85f && h in 0.04f..0.85f) {
+                        val rect = RectF(max(0f, cx - w / 2f), max(0f, cy - h / 2f), min(1f, cx + w / 2f), min(1f, cy + h / 2f))
+                        val lbl = classes[bestIdx]
+                        val col = when (lbl) {
+                            "jadalny" -> Color.parseColor("#2E7D32")
+                            "trujacy" -> Color.parseColor("#C62828")
+                            else -> Color.parseColor("#F9A825")
+                        }
+                        rawFound.add(Detection(rect, lbl, bestProb, col))
+                    }
+                }
+            }
+            tensor.close()
+            results.close()
+
+            val confirmed = rawFound.filter { cur ->
+                prevFrameDetections.any { prev ->
+                    prev.label == cur.label &&
+                    abs(prev.rect.centerX() - cur.rect.centerX()) < 0.15f &&
+                    abs(prev.rect.centerY() - cur.rect.centerY()) < 0.15f
+                }
+            }
+            prevFrameDetections = rawFound
+
+            if (confirmed.isNotEmpty()) {
+                triggerAlertAndSaveHit(rotated, confirmed)
+            }
+
+            val now = System.currentTimeMillis()
+            val toDraw = if (confirmed.isNotEmpty()) {
+                lastConfirmedDetections = confirmed
+                lastConfirmedTime = now
+                confirmed
+            } else if (now - lastConfirmedTime < 450L) {
+                lastConfirmedDetections
+            } else {
+                emptyList()
+            }
+
+            runOnUiThread {
+                overlayView.imageWidth = rotW
+                overlayView.imageHeight = rotH
+                overlayView.detections = toDraw
+                overlayView.invalidate()
+            }
+        } catch (_: Exception) {
+        } finally {
+            image.close()
+        }
+    }
+}
