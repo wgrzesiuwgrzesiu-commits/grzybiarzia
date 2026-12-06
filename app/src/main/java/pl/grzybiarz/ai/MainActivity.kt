@@ -254,9 +254,7 @@ class MainActivity : AppCompatActivity() {
         cameraProviderFuture.addListener({
             val cameraProvider = cameraProviderFuture.get()
             val previewBuilder = Preview.Builder()
-            try {
-                previewBuilder.setPreviewStabilizationEnabled(true)
-            } catch (_: Exception) {}
+          
         }, ContextCompat.getMainExecutor(this))
     }
 
